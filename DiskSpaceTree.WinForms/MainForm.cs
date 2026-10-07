@@ -1,6 +1,8 @@
+using System.Collections;
 using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Diagnostics;
+using BrightIdeasSoftware;
 using DiskSpaceTree.Data.Persistence;
 using DiskSpaceTree.Models;
 using DiskSpaceTree.Services;
@@ -16,7 +18,7 @@ public partial class MainForm : Form
     private readonly ToolStripStatusLabel _statusCountLabel;
     private readonly ToolStripStatusLabel _statusDirsLabel;
     private readonly ToolStripStatusLabel _statusTotalSizeLabel;
-    private readonly TreeView _treeView;
+    private readonly TreeListView _treeListView;
     private readonly DataGridView _topDirectoriesGrid;
     private FileSystemNode? _rootNode;
     private DateTime _scanStartedAt;
@@ -115,22 +117,59 @@ public partial class MainForm : Form
         };
         topPanel.Controls.Add(_statusLabel);
 
-        _treeView = new TreeView
+        _treeListView = new TreeListView
         {
             Dock = DockStyle.Fill,
-            ShowNodeToolTips = true
+            FullRowSelect = true,
+            HideSelection = false,
+            ShowItemToolTips = true
         };
-        typeof(Control).GetProperty("DoubleBuffered",
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
-            ?.SetValue(_treeView, true);
-        _treeView.NodeMouseClick += TreeView_NodeMouseClick;
-        _treeView.BeforeExpand += TreeView_BeforeExpand;
+
+        _treeListView.Columns.Add(new OLVColumn
+        {
+            Text = "Name",
+            Width = 300,
+            AspectGetter = o => o is FileSystemNode n ? n.Name : null
+        });
+        _treeListView.Columns.Add(new OLVColumn
+        {
+            Text = "Size (KB)",
+            Width = 110,
+            TextAlign = HorizontalAlignment.Right,
+            AspectToStringFormat = "{0:N0}",
+            AspectGetter = o => o is FileSystemNode n ? n.SizeInKb : null
+        });
+        _treeListView.Columns.Add(new OLVColumn
+        {
+            Text = "Files",
+            Width = 90,
+            TextAlign = HorizontalAlignment.Right,
+            AspectToStringFormat = "{0:N0}",
+            AspectGetter = o => o is FileSystemNode n ? n.FileCount : null
+        });
+        _treeListView.Columns.Add(new OLVColumn
+        {
+            Text = "Path",
+            Width = 340,
+            FillsFreeSpace = true,
+            AspectGetter = o => o is FileSystemNode n ? n.Path : null
+        });
+
+        // The renderer is only attached to a column by the TreeColumnRenderer
+        // setter (which is a no-op while Columns is empty), so re-assign it now
+        // that the columns exist — this gives column 0 the tree indent/arrows.
+        _treeListView.TreeColumnRenderer = _treeListView.TreeColumnRenderer;
+        _treeListView.CanExpandGetter = o => o is FileSystemNode n && n.Children.Count > 0;
+        _treeListView.ChildrenGetter = o => o is FileSystemNode n ? n.Children : null;
+        _treeListView.CellToolTipGetter = (_, model) => model is FileSystemNode n ? n.Path : null;
+        _treeListView.FormatRow += TreeListView_FormatRow;
+        _treeListView.CellRightClick += TreeListView_CellRightClick;
 
         var contextMenu = new ContextMenuStrip();
         var openMenuItem = new ToolStripMenuItem("Open in Explorer");
         openMenuItem.Click += OpenInExplorer_Click;
         contextMenu.Items.Add(openMenuItem);
-        _treeView.ContextMenuStrip = contextMenu;
+        _treeListView.ContextMenuStrip = contextMenu;
 
         var statusStrip = new StatusStrip { Dock = DockStyle.Bottom };
         _statusPathLabel = new ToolStripStatusLabel
@@ -195,7 +234,7 @@ public partial class MainForm : Form
         });
 
         _treeTabPage = new TabPage("Tree View") { Dock = DockStyle.Fill };
-        _treeTabPage.Controls.Add(_treeView);
+        _treeTabPage.Controls.Add(_treeListView);
 
         _topDirectoriesTabPage = new TabPage("Top 20 Directories") { Dock = DockStyle.Fill };
 
@@ -430,39 +469,41 @@ public partial class MainForm : Form
         if (_treeUpdateQueue.IsEmpty)
             return;
 
-        _treeView.BeginUpdate();
-        try
+        // Expand the root as soon as its first children arrive.
+        if (_rootNode is not null &&
+            _rootNode.Children.Count > 0 &&
+            !_treeListView.IsExpanded(_rootNode))
         {
-            while (_treeUpdateQueue.TryDequeue(out var node))
+            _treeListView.Expand(_rootNode);
+        }
+
+        // Dedupe: the same node can be enqueued many times per tick
+        // (discovery, completion, and every ancestor size update).
+        var models = new HashSet<FileSystemNode>();
+        while (_treeUpdateQueue.TryDequeue(out var node))
+        {
+            models.Add(node);
+
+            // RebuildChildren() is a no-op for a model the tree has no branch for
+            // yet, so a brand-new child passed on its own would not show up.
+            // Pass its parent as well: rebuilding the parent's children through the
+            // ChildrenGetter is what makes the new child's row appear.
+            if (node.Parent is not null)
             {
-                if (node.TreeNode is DisplayTreeNode existingNode)
-                {
-                    // Only update if the displayed text actually changed.
-                    var newText = node.DisplayText;
-                    if (existingNode.Text != newText)
-                    {
-                        existingNode.DisplayText = newText;
-                    }
-
-                    existingNode.ForeColor = node.HasError ? Color.Red : SystemColors.WindowText;
-                }
-                else
-                {
-                    // First pass: node is new — create its tree node and attach to parent.
-                    var treeNode = new DisplayTreeNode(node.DisplayText, node.Path);
-                    node.TreeNode = treeNode;
-
-                    if (node.Parent?.TreeNode is DisplayTreeNode parentTreeNode)
-                    {
-                        parentTreeNode.Nodes.Add(treeNode);
-                    }
-                }
+                models.Add(node.Parent);
             }
         }
-        finally
+
+        if (models.Count == 0)
+            return;
+
+        var list = new ArrayList();
+        foreach (var model in models)
         {
-            _treeView.EndUpdate();
+            list.Add(model);
         }
+
+        _treeListView.RefreshObjects(list);
     }
 
     private void LoadDrives()
@@ -498,7 +539,7 @@ public partial class MainForm : Form
         _cancellationTokenSource = new CancellationTokenSource();
         IsBusy = true;
 
-        _treeView.Nodes.Clear();
+        _treeListView.Roots = null;
         _topDirectoriesGrid.DataSource = null;
         _sizeChangesGrid.DataSource = null;
         _currentExecCombo.DataSource = null;
@@ -510,11 +551,9 @@ public partial class MainForm : Form
         // Drain any stale items from a previous scan.
         while (_treeUpdateQueue.TryDequeue(out _)) { }
 
-        // Create the root tree node and link it.
-        var rootDisplayNode = new DisplayTreeNode(driveNode.DisplayText, driveNode.Path);
-        driveNode.TreeNode = rootDisplayNode;
-        _treeView.Nodes.Add(rootDisplayNode);
-        rootDisplayNode.Expand();
+        // Present the scan root; it expands automatically once its first
+        // children are discovered (see ProcessTreeQueue).
+        _treeListView.Roots = new[] { driveNode };
 
         // Subscribe to scanner events — they enqueue nodes for the UI thread.
         _scanner.DirectoryDiscovered += Scanner_DirectoryDiscovered;
@@ -646,35 +685,28 @@ public partial class MainForm : Form
             : $"{count} drive(s) available. Select a drive and click Scan.";
     }
 
-    private void TreeView_BeforeExpand(object? sender, TreeViewCancelEventArgs e)
+    private void TreeListView_CellRightClick(object? sender, CellRightClickEventArgs e)
     {
-        if (e.Node?.Tag is FileSystemNode node)
+        // Right-clicking does not select the row natively; do it for the context menu.
+        if (e.Item is not null)
         {
-            node.IsExpanded = true;
+            _treeListView.SelectObject(e.Item.RowObject);
         }
     }
 
-    private void TreeView_NodeMouseClick(object? sender, TreeNodeMouseClickEventArgs e)
+    private void TreeListView_FormatRow(object? sender, FormatRowEventArgs e)
     {
-        if (e.Button == MouseButtons.Right)
-        {
-            _treeView.SelectedNode = e.Node;
-        }
+        // Set both branches: OLV can reuse row objects, so never leave a stale color.
+        e.Item.ForeColor = e.Model is FileSystemNode { HasError: true }
+            ? Color.Red
+            : SystemColors.WindowText;
     }
 
     private void OpenInExplorer_Click(object? sender, EventArgs e)
     {
-        if (_treeView.SelectedNode is DisplayTreeNode displayNode &&
-            !string.IsNullOrEmpty(displayNode.ToolTipText))
+        if (_treeListView.SelectedObject is FileSystemNode node)
         {
-            try
-            {
-                Process.Start(new ProcessStartInfo("explorer.exe", $"\"{displayNode.ToolTipText}\"") { UseShellExecute = true });
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show($"Failed to open Explorer: {ex.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
+            OpenInExplorer(node);
         }
     }
 
