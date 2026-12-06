@@ -15,3 +15,9 @@
 8. 2026-11-26 16:35 UTC — Top directories tab now shows the top 50 directories instead of 20. Introduced a single `TopDirectoriesCount` constant used by the tab title and both call sites (live scan view and the persisted execution view).
 
 9. 2026-11-26 16:58 UTC — Fixed the tree staying empty during scans. Root cause: ObjectListView's `VirtualObjectListView` sets the row count by reflecting into WinForms' private `virtualListSize` field, which modern .NET renamed to `_virtualListSize`; the lookup returned null and the resulting NRE was swallowed inside `SetVirtualListSize`, so `GetItemCount()` stayed 0 and both `Expand` and `RefreshObjects` early-returned forever. Added `OlvCompatibility.PatchVirtualListSizeField()` (called from `Program.Main` and defensively from the `MainForm` constructor) which injects the correct `FieldInfo`. Also made `ChildrenGetter` snapshot `Children` under `FileSystemNode.SyncRoot` to prevent enumeration-during-mutation races between scan workers and the UI.
+
+10. 2026-12-06 16:18 UTC — Size Changes tab: added a "Show top" selector (50 to 500 in 50 increments, default 50) that controls how many directories are loaded, applying to both the changes view and the single-scan top directories view; and a "Filter" text box that narrows the already-loaded list client-side by path or name (case-insensitive substring), without re-querying the database.
+
+11. 2026-12-06 16:45 UTC — Filter now accepts multiple terms separated by space or comma, with AND semantics: a row is shown only when every term matches its path or name (case-insensitive substring).
+
+12. 2026-12-06 16:50 UTC — Size Changes tab now shows a "— loading..." suffix on the scan-name label while the comparison or top-directories query is running, restoring the label when data arrives or if the load fails.

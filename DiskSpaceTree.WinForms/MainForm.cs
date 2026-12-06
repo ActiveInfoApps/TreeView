@@ -37,6 +37,9 @@ public partial class MainForm : Form
     private readonly Label _scanNameLabel;
     private readonly ComboBox _currentExecCombo;
     private readonly ComboBox _previousExecCombo;
+    private readonly ComboBox _topChangesCountCombo;
+    private readonly TextBox _filterTextBox;
+    private List<Data.Persistence.DirectoryChangeDto>? _loadedChanges;
     private List<Data.Persistence.ExecutionDto> _executions = [];
     private long _directoriesScannedCount;
     private string _topDirectoriesHash = string.Empty;
@@ -350,7 +353,7 @@ public partial class MainForm : Form
         var sizeChangesTopPanel = new Panel
         {
             Dock = DockStyle.Top,
-            Height = 35
+            Height = 64
         };
 
         var currentExecLabel = new Label
@@ -417,6 +420,44 @@ public partial class MainForm : Form
             }
         };
         sizeChangesTopPanel.Controls.Add(showDbButton);
+
+        var topChangesCountLabel = new Label
+        {
+            Text = "Show top:",
+            AutoSize = true,
+            Location = new Point(5, 39)
+        };
+        sizeChangesTopPanel.Controls.Add(topChangesCountLabel);
+
+        _topChangesCountCombo = new ComboBox
+        {
+            Width = 70,
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            Location = new Point(80, 35)
+        };
+        for (var n = 50; n <= 500; n += 50)
+        {
+            _topChangesCountCombo.Items.Add(n);
+        }
+        _topChangesCountCombo.SelectedIndex = 0;
+        _topChangesCountCombo.SelectedIndexChanged += (_, _) => RefreshSizeChangesGrid();
+        sizeChangesTopPanel.Controls.Add(_topChangesCountCombo);
+
+        var filterLabel = new Label
+        {
+            Text = "Filter:",
+            AutoSize = true,
+            Location = new Point(170, 39)
+        };
+        sizeChangesTopPanel.Controls.Add(filterLabel);
+
+        _filterTextBox = new TextBox
+        {
+            Width = 250,
+            Location = new Point(220, 35)
+        };
+        _filterTextBox.TextChanged += (_, _) => ApplyChangesFilter();
+        sizeChangesTopPanel.Controls.Add(_filterTextBox);
 
         var sizeChangesHintLabel = new Label
         {
@@ -557,6 +598,7 @@ public partial class MainForm : Form
         _treeListView.Roots = null;
         _topDirectoriesGrid.DataSource = null;
         _sizeChangesGrid.DataSource = null;
+        _loadedChanges = null;
         _currentExecCombo.DataSource = null;
         _previousExecCombo.DataSource = null;
         _statusPathLabel.Text = string.Empty;
@@ -835,25 +877,49 @@ public partial class MainForm : Form
         if (_previousExecCombo.SelectedItem is Data.Persistence.ExecutionDto previous &&
             current.Id != previous.Id)
         {
-            _scanNameLabel.Text = $"Changes: {current.DisplayText} vs {previous.DisplayText}";
-            await LoadChangesAsync(current.Id, previous.Id);
+            await LoadChangesAsync(current.Id, previous.Id,
+                $"Changes: {current.DisplayText} vs {previous.DisplayText}");
         }
         else
         {
-            _scanNameLabel.Text = $"Top directories: {current.DisplayText}";
-            await LoadTopDirectoriesAsync(current.Id);
+            await LoadTopDirectoriesAsync(current.Id, $"Top directories: {current.DisplayText}");
         }
     }
 
-    private async Task LoadChangesAsync(Guid currentId, Guid previousId)
+    private int SelectedTopChangesCount =>
+        _topChangesCountCombo.SelectedItem is int count ? count : 50;
+
+    private void ApplyChangesFilter()
     {
+        var terms = _filterTextBox.Text.Split(
+            new[] { ' ', ',' },
+            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+        if (terms.Length == 0 || _loadedChanges is null)
+        {
+            _sizeChangesGrid.DataSource = _loadedChanges;
+            return;
+        }
+
+        _sizeChangesGrid.DataSource = _loadedChanges
+            .Where(c => terms.All(t =>
+                c.Path.Contains(t, StringComparison.OrdinalIgnoreCase) ||
+                c.Name.Contains(t, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+    }
+
+    private async Task LoadChangesAsync(Guid currentId, Guid previousId, string title)
+    {
+        _scanNameLabel.Text = $"{title} — loading...";
         try
         {
             var persistence = new ScanPersistenceService();
-            var changes = await persistence.GetChangedDirectoriesAsync(currentId, previousId, 50);
+            var changes = await persistence.GetChangedDirectoriesAsync(currentId, previousId, SelectedTopChangesCount);
             InvokeOnUiThread(() =>
             {
-                _sizeChangesGrid.DataSource = changes;
+                _scanNameLabel.Text = title;
+                _loadedChanges = changes;
+                ApplyChangesFilter();
                 if (changes.Count > 0)
                 {
                     _tabControl.SelectedTab = _sizeChangesTabPage;
@@ -863,18 +929,22 @@ public partial class MainForm : Form
         catch
         {
             // Non-fatal; grid stays empty.
+            InvokeOnUiThread(() => _scanNameLabel.Text = title);
         }
     }
 
-    private async Task LoadTopDirectoriesAsync(Guid executionId)
+    private async Task LoadTopDirectoriesAsync(Guid executionId, string title)
     {
+        _scanNameLabel.Text = $"{title} — loading...";
         try
         {
             var persistence = new ScanPersistenceService();
-            var dirs = await persistence.GetTopDirectoriesAsync(executionId, TopDirectoriesCount);
+            var dirs = await persistence.GetTopDirectoriesAsync(executionId, SelectedTopChangesCount);
             InvokeOnUiThread(() =>
             {
-                _sizeChangesGrid.DataSource = dirs;
+                _scanNameLabel.Text = title;
+                _loadedChanges = dirs;
+                ApplyChangesFilter();
                 if (dirs.Count > 0)
                 {
                     _tabControl.SelectedTab = _sizeChangesTabPage;
@@ -884,6 +954,7 @@ public partial class MainForm : Form
         catch
         {
             // Non-fatal; grid stays empty.
+            InvokeOnUiThread(() => _scanNameLabel.Text = title);
         }
     }
 
