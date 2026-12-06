@@ -4,7 +4,7 @@
 
 After every process that modifies the code append an entry to:
 
-  "C:\TreeView\Documents\Change List.md"
+  Documents/Change List.md
 
 Format:
 - Entries are numbered serially (1, 2, 3, …), continuing from the last entry in the file.
@@ -61,19 +61,18 @@ The Data project uses EF Core 9.x with SQLite.
 
 Two-stage pipeline in `DiskSpaceScanner.ScanDirectoryAsync`:
 1. **ListingDirectories** — `BuildDirectoryListAsync` discovers dirs, builds `FileSystemNode` tree, enqueues each dir
-2. **ScanningFiles** — `DrainDirectoryQueueAsync` processes queue (FIFO), calls `AccumulateToSelfAndAncestors` for size rollup, fires `DirectoryCompleted` per dir, triggers `SortChildrenBySizeDescending` (via `ObservableChildCollection.ReplaceWith`) when a parent's last child finishes
+2. **ScanningFiles** — `DrainDirectoryQueueAsync` runs on `MaxConcurrentFileScans` parallel workers that dequeue the queue (FIFO), call `AccumulateToSelfAndAncestors` for size rollup, fire `DirectoryCompleted` per dir, trigger `SortChildrenBySizeDescending` (via `ObservableChildCollection.ReplaceWith`) when a parent's last child finishes
 
-Key constants: `DefaultMaxDirectoriesToScan = 10000`, `DirectoryScanTaskDepth = 4`
+Key constants: `DefaultMaxDirectoriesToScan = 500000000`, `DirectoryScanTaskDepth = 2`. File-scan worker count: `MaxConcurrentFileScans` (constructor override; default `clamp(ProcessorCount, 2, 8)`)
 
 The `IFileSystemAccessor` abstraction enables testing without real filesystem access.
 
 ### Tree view (WinForms)
 
-- Root node subscribed to `Children.CollectionChanged` at scan start
-- `SubscribeToNode` is idempotent (checks `_nodeMap`) — safe to call repeatedly
+- `TreeListView` (ObjectListView) bound to `FileSystemNode` models via `Roots`, `CanExpandGetter`, `ChildrenGetter`
+- Scanner events enqueue nodes into a `ConcurrentQueue<FileSystemNode>`; a 100 ms UI timer drains it via `RefreshObjects` (deduped per tick; each node's parent is passed too so newly discovered children appear)
+- Root auto-expands once its first children arrive (see `ProcessTreeQueue`)
 - `SortChildrenBySizeDescending` uses `ReplaceWith` (single suppressed Reset) — no per-item event flood
-- Reset handler wraps rebuild in `BeginUpdate/EndUpdate` to batch layout
-- Listing-phase Children events are ignored (`_scanner.CurrentStage == ListingDirectories`)
 
 ### Persistence (DiskSpaceTree.Data)
 

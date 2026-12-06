@@ -319,10 +319,12 @@ public class DiskSpaceScannerTests
 
         var scanner = new DiskSpaceScanner(fs);
         var result = CreateNode(@"C:\root");
+        // File scanning runs on concurrent workers, so the event sinks must be thread-safe.
+        var sync = new object();
         var completedDirs = new List<string>();
-        scanner.DirectoryCompleted += (s, node) => completedDirs.Add(node.Path);
+        scanner.DirectoryCompleted += (s, node) => { lock (sync) { completedDirs.Add(node.Path); } };
         var reports = new List<ScanStatus>();
-        var progress = new Progress<ScanStatus>(reports.Add);
+        var progress = new Progress<ScanStatus>(status => { lock (sync) { reports.Add(status); } });
 
         await scanner.ScanDirectoryAsync(result, progress);
 
@@ -335,5 +337,40 @@ public class DiskSpaceScannerTests
         Assert.Contains(@"C:\root\sub1", completedDirs);
         Assert.Contains(@"C:\root\sub2", completedDirs);
         Assert.Contains(@"C:\root\sub2\deep", completedDirs);
+    }
+
+    [Fact]
+    public async Task ScanDirectoryAsync_ConcurrentWorkers_AccumulateTotalsCorrectly()
+    {
+        var fs = new InMemoryFileSystemAccessor();
+        fs.AddFile(@"C:\root", "root.txt", 2048);
+        fs.AddChildDirectory(@"C:\root", "sub1");
+        fs.AddFile(@"C:\root\sub1", "a.txt", 1024);
+        fs.AddChildDirectory(@"C:\root\sub1", "deep");
+        fs.AddFile(@"C:\root\sub1\deep", "d.txt", 1024);
+        fs.AddChildDirectory(@"C:\root", "sub2");
+        fs.AddFile(@"C:\root\sub2", "b.txt", 512);
+
+        var scanner = new DiskSpaceScanner(fs, maxConcurrentFileScans: 8);
+        var result = CreateNode(@"C:\root");
+        var completed = 0;
+        scanner.DirectoryCompleted += (_, _) => Interlocked.Increment(ref completed);
+
+        await scanner.ScanDirectoryAsync(result);
+
+        // Per-directory rounded-up KB accumulate up the tree:
+        // root 2 + sub1 1 + deep 1 + sub2 1 = 5 KB.
+        Assert.Equal(5, result.SizeInKb);
+        Assert.Equal(4, scanner.DirectoriesFound);
+        Assert.Equal(3, scanner.DirectoriesScanned);
+        Assert.Equal(4, completed);
+
+        // Children are sorted by recursive size descending once the subtree is
+        // complete: sub1 (2 KB) before sub2 (1 KB).
+        Assert.Equal("sub1", result.Children[0].Name);
+        Assert.Equal(2, result.Children[0].SizeInKb);
+        Assert.Equal("sub2", result.Children[1].Name);
+        Assert.Equal(1, result.Children[1].SizeInKb);
+        Assert.Equal(1, result.Children[0].Children[0].SizeInKb);
     }
 }

@@ -40,9 +40,11 @@ public partial class MainForm : Form
     private List<Data.Persistence.ExecutionDto> _executions = [];
     private long _directoriesScannedCount;
     private string _topDirectoriesHash = string.Empty;
+    private const int TopDirectoriesCount = 50;
 
     public MainForm()
     {
+        OlvCompatibility.PatchVirtualListSizeField();
         _scanner = new DiskSpaceScanner(new FileSystemAccessor());
 
         Text = "Disk Space Tree";
@@ -160,7 +162,20 @@ public partial class MainForm : Form
         // that the columns exist — this gives column 0 the tree indent/arrows.
         _treeListView.TreeColumnRenderer = _treeListView.TreeColumnRenderer;
         _treeListView.CanExpandGetter = o => o is FileSystemNode n && n.Children.Count > 0;
-        _treeListView.ChildrenGetter = o => o is FileSystemNode n ? n.Children : null;
+        _treeListView.ChildrenGetter = o =>
+        {
+            if (o is not FileSystemNode n)
+            {
+                return null;
+            }
+
+            // Snapshot under the scanner's lock: scan workers mutate Children
+            // (Add / ReplaceWith both hold SyncRoot) while the UI enumerates it.
+            lock (n.SyncRoot)
+            {
+                return n.Children.ToList();
+            }
+        };
         _treeListView.CellToolTipGetter = (_, model) => model is FileSystemNode n ? n.Path : null;
         _treeListView.FormatRow += TreeListView_FormatRow;
         _treeListView.CellRightClick += TreeListView_CellRightClick;
@@ -236,7 +251,7 @@ public partial class MainForm : Form
         _treeTabPage = new TabPage("Tree View") { Dock = DockStyle.Fill };
         _treeTabPage.Controls.Add(_treeListView);
 
-        _topDirectoriesTabPage = new TabPage("Top 20 Directories") { Dock = DockStyle.Fill };
+        _topDirectoriesTabPage = new TabPage($"Top {TopDirectoriesCount} Directories") { Dock = DockStyle.Fill };
 
         var topHintLabel = new Label
         {
@@ -764,7 +779,7 @@ public partial class MainForm : Form
     private void PopulateTopDirectories()
     {
         // Rank scanned directories by the size of their own files only, excluding subdirectories.
-        var top = _scanner.GetTopDirectories(20);
+        var top = _scanner.GetTopDirectories(TopDirectoriesCount);
 
         var hash = ComputeDirectoryHash(top);
         if (hash == _topDirectoriesHash)
@@ -856,7 +871,7 @@ public partial class MainForm : Form
         try
         {
             var persistence = new ScanPersistenceService();
-            var dirs = await persistence.GetTopDirectoriesAsync(executionId, 20);
+            var dirs = await persistence.GetTopDirectoriesAsync(executionId, TopDirectoriesCount);
             InvokeOnUiThread(() =>
             {
                 _sizeChangesGrid.DataSource = dirs;

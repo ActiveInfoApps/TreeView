@@ -30,13 +30,24 @@ public sealed class DiskSpaceScanner
     /// <summary>Raised for each ancestor whose rolling totals change during accumulation.</summary>
     public event EventHandler<FileSystemNode>? AncestorUpdated;
 
-    public DiskSpaceScanner(IFileSystemAccessor fileSystemAccessor, int maxDirectoriesToScan = DefaultMaxDirectoriesToScan)
+    /// <param name="maxConcurrentFileScans">
+    /// Number of directories whose files are scanned in parallel. 0 picks an
+    /// automatic value between 2 and 8 based on the processor count.
+    /// </param>
+    public DiskSpaceScanner(IFileSystemAccessor fileSystemAccessor, int maxDirectoriesToScan = DefaultMaxDirectoriesToScan,
+        int maxConcurrentFileScans = 0)
     {
         _fileSystemAccessor = fileSystemAccessor ?? throw new ArgumentNullException(nameof(fileSystemAccessor));
         MaxDirectoriesToScan = maxDirectoriesToScan;
+        MaxConcurrentFileScans = maxConcurrentFileScans > 0
+            ? maxConcurrentFileScans
+            : Math.Clamp(Environment.ProcessorCount, 2, 8);
     }
 
     public int MaxDirectoriesToScan { get; }
+
+    /// <summary>Number of concurrent file-scan drain workers.</summary>
+    public int MaxConcurrentFileScans { get; }
 
     /// <summary>The total number of directories discovered during the listing stage.</summary>
     public long DirectoriesFound => _foundDirectories.Count;
@@ -110,10 +121,14 @@ public sealed class DiskSpaceScanner
         Interlocked.Exchange(ref _filesProcessed, 0);
         Interlocked.Exchange(ref _listingComplete, 0);
 
-        // Start file scanning immediately — it drains the queue as directories
-        // become available during listing.
+        // Start file scanning immediately — the workers drain the queue as
+        // directories become available during listing.
         _currentStage = ScanStage.ScanningFiles;
-        var drainTask = Task.Run(() => DrainDirectoryQueueAsync(progress, cancellationToken), cancellationToken);
+        var drainTasks = new Task[MaxConcurrentFileScans];
+        for (var i = 0; i < drainTasks.Length; i++)
+        {
+            drainTasks[i] = Task.Run(() => DrainDirectoryQueueAsync(progress, cancellationToken), cancellationToken);
+        }
 
         // Stage 1: discover all directories so the tree is populated.
         _currentStage = ScanStage.ListingDirectories;
@@ -136,9 +151,12 @@ public sealed class DiskSpaceScanner
 
         progress?.Report(new ScanStatus(node.Path, _filesProcessed, ScanStage.ListingDirectories, DirectoriesFound, DirectoriesScanned));
 
-        await drainTask;
+        await Task.WhenAll(drainTasks);
     }
 
+    // One loop per concurrent worker: each directory is dequeued and scanned by
+    // exactly one worker. Workers exit once listing is complete and the queue is
+    // empty (or the scan limit is reached).
     private async Task DrainDirectoryQueueAsync(IProgress<ScanStatus>? progress, CancellationToken cancellationToken)
     {
         while (true)
@@ -333,8 +351,8 @@ public sealed class DiskSpaceScanner
             lock (node.SyncRoot)
             {
                 node.Children.Add(childNode);
-                node.PendingChildCount++;
             }
+            Interlocked.Increment(ref node.PendingChildCount);
 
             DirectoryDiscovered?.Invoke(this, childNode);
 

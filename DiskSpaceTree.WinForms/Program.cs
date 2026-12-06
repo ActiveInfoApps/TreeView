@@ -9,6 +9,7 @@ static class Program
     static async Task Main()
     {
         ApplicationConfiguration.Initialize();
+        OlvCompatibility.PatchVirtualListSizeField();
 
         await using (var context = new ScanDbContext())
         {
